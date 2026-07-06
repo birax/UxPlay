@@ -468,7 +468,11 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
 
     raop_t *raop = conn->raop;
     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
-    assert(airplay_video);
+    /* an /action request (e.g. a lingering unhandledURLResponse for a previous media
+       playlist fetch) can legitimately arrive after the video session it refers to was
+       already torn down (e.g. by raop_remove_hls_connections on the receiver side) --
+       that's a stale/late request, not a programming error, so answer 400 rather than
+       aborting the process. */
     bool data_is_plist = false;
     plist_t req_root_node = NULL;
     uint64_t uint_val = 0;
@@ -476,6 +480,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
     int fcup_response_statuscode = 0;
     char *type = NULL;
     bool logger_debug = (logger_get_level(raop->logger) >= LOGGER_DEBUG);
+    if (!airplay_video) goto post_action_error;
 
     const char* session_id = http_request_get_header(request, "X-Apple-Session-ID");
     if (!session_id) {

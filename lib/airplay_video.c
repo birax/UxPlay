@@ -631,10 +631,16 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     /* dont store duplicate media paylists */
     for (int i = 0; i < num ; i++) {
         if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
-            assert(strcmp(media_data_store[i].playlist, media_playlist) == 0);
-            media_data_store[num].num = i;
-            free (media_playlist);
-            return 1;
+            if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
+                media_data_store[num].num = i;
+                free (media_playlist);
+                return 1;
+            }
+            /* same URI but different content: expected for live streams, whose
+               media playlist keeps changing (new segments appended/old ones
+               dropped) -- unlike VOD, it's not actually a duplicate. Store this
+               slot's fresh content instead of aliasing it to the stale one. */
+            break;
         }
     }
     media_item_t *media_item = &media_data_store[num];
@@ -791,9 +797,22 @@ char *adjust_master_playlist (char *fcup_response_data, int fcup_response_datale
     return new_master;
 }
 
+/* returns an independent, null-terminated heap copy of s (caller must free) */
+static char *_raw_copy_playlist(const char *s) {
+    size_t len = strlen(s);
+    char *copy = (char *) malloc(len + 1);
+    if (!copy) {
+        printf("Memory allocation failure (playlist_copy)\n");
+        exit(1);
+    }
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
 char *adjust_yt_condensed_playlist(const char *media_playlist) {
-/* this copies a Media Playlist into a null-terminated string. 
-   If it has the "#YT-EXT-CONDENSED-URI" header, it is also expanded into 
+/* this copies a Media Playlist into a null-terminated string.
+   If it has the "#YT-EXT-CONDENSED-URI" header, it is also expanded into
    the full Media Playlist format.
    It  returns a pointer to the expanded playlist, WHICH MUST BE FREED AFTER USE */
 
@@ -804,42 +823,47 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     size_t params_len;
     size_t prefix_len;
     const char* ptr = strstr(media_playlist, "#EXTM3U\n");
+    if (!ptr) return _raw_copy_playlist(media_playlist);
 
     ptr += strlen("#EXTM3U\n");
-    assert(ptr);
     if (strncmp(ptr, "#YT-EXT-CONDENSED-URL", strlen("#YT-EXT-CONDENSED-URL"))) {
-        size_t len = strlen(media_playlist);
-        char * playlist_copy = (char *) malloc(len + 1);
-        if (!playlist_copy) {
-            printf("Memory allocation failure (playlist_copy)\n");
-            exit(1);
-        }
-        memcpy(playlist_copy, media_playlist, len);
-        playlist_copy[len] = '\0';
-        return playlist_copy;
+        return _raw_copy_playlist(media_playlist);
     }
+    /* condensed format assumed by everything below (BASE-URI/PARAMS/PREFIX all
+       present) is only known to hold for YouTube's VOD playlists; live streams
+       or other variants may omit fields, so bail out to a raw copy instead of
+       crashing on the resulting NULL pointer arithmetic. */
     ptr = strstr(ptr, "BASE-URI=");
+    if (!ptr) return _raw_copy_playlist(media_playlist);
     base_uri_begin = strchr(ptr, '"');
+    if (!base_uri_begin) return _raw_copy_playlist(media_playlist);
     base_uri_begin++;
     ptr = strchr(base_uri_begin, '"');
+    if (!ptr) return _raw_copy_playlist(media_playlist);
     base_uri_len = ptr - base_uri_begin;
     char *base_uri = (char *) calloc(base_uri_len + 1, sizeof(char));
     assert(base_uri);
     memcpy(base_uri, base_uri_begin, base_uri_len);  //must free
 
     ptr = strstr(ptr, "PARAMS=");
+    if (!ptr) { free(base_uri); return _raw_copy_playlist(media_playlist); }
     params_begin = strchr(ptr, '"');
+    if (!params_begin) { free(base_uri); return _raw_copy_playlist(media_playlist); }
     params_begin++;
     ptr = strchr(params_begin,'"');
+    if (!ptr) { free(base_uri); return _raw_copy_playlist(media_playlist); }
     params_len = ptr - params_begin;
     char *params = (char *) calloc(params_len + 1, sizeof(char));
     assert(params);
     memcpy(params, params_begin, params_len);  //must free
 
     ptr = strstr(ptr, "PREFIX=");
+    if (!ptr) { free(base_uri); free(params); return _raw_copy_playlist(media_playlist); }
     prefix_begin = strchr(ptr, '"');
+    if (!prefix_begin) { free(base_uri); free(params); return _raw_copy_playlist(media_playlist); }
     prefix_begin++;
     ptr = strchr(prefix_begin,'"');
+    if (!ptr) { free(base_uri); free(params); return _raw_copy_playlist(media_playlist); }
     prefix_len = ptr - prefix_begin;
     char *prefix = (char *) calloc(prefix_len + 1, sizeof(char));
     assert(prefix);
@@ -886,8 +910,12 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     }
 
     size_t old_size = strlen(media_playlist);
-    size_t new_len = old_size;
-    new_len += count * (base_uri_len + params_len);
+    /* Deliberately not attempting an exact/tight size estimate: this playlist text is
+       small (a segment list, a few KB at most) and this buffer is short-lived, so a
+       large flat over-allocation costs nothing meaningful. Two prior "tightened" margin
+       attempts still underestimated real playlists and overflowed new_playlist below,
+       so this pads by several multiples of the input rather than a per-chunk formula. */
+    size_t new_len = (old_size + 4096) * 4 + (size_t) count * 4096;
 
     int byte_count = 0;
     char * new_playlist = (char *) malloc(new_len + 1);
@@ -900,7 +928,9 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     char *new_pos = new_playlist;
     ptr = old_pos;
     ptr = strstr(old_pos, "#EXTINF:");
-    size_t len = ptr - old_pos;
+    /* ptr itself must stay NULL if not found, so the while(ptr) loop below
+       correctly terminates -- only the length computation needs a safe fallback. */
+    size_t len = (ptr ? ptr : old_pos + strlen(old_pos)) - old_pos;
     /* copy header section before chunks */
     memcpy(new_pos, old_pos, len);
     byte_count += len;
@@ -910,6 +940,7 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
         /* for each chunk */
         const char *end = NULL;
         const char *start = strstr(ptr, prefix);
+        if (!start) break; /* malformed/unexpected chunk shape: stop, let tail-copy pick up the rest */
         len = start - ptr;
         /* copy first line of chunk entry */
         memcpy(new_pos, old_pos, len);
@@ -945,6 +976,9 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
             byte_count++;
             new_pos++;
 
+            /* live streams (no #EXT-X-ENDLIST) or otherwise-unexpected shapes can leave
+               the last chunk with no following '/' or "#EXT" marker to find here */
+            if (!end) end = old_pos + strlen(old_pos);
             len = end - old_pos;
             end++;
 
@@ -965,7 +999,10 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
     new_pos += len;
     old_pos += len;
 
-    assert(byte_count == (int) new_len);
+    /* new_len is a padded upper bound (see allocation above), not an exact size,
+       so terminate at the real end rather than relying on the pre-set new_len byte. */
+    new_playlist[byte_count] = '\0';
+    assert(byte_count <= (int) new_len);
 
     free (prefix);
     free (base_uri);
