@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <pthread.h>
 
 #include "raop.h"
 #include "airplay_video.h"
@@ -62,6 +63,12 @@ struct airplay_video_s {
     char *master_playlist;
     media_item_t *media_data_store;
     int num_uri;
+    /* a live stream's master playlist gets re-fetched periodically (to discover new
+       segments), which destroys and recreates the whole media_data_store below --
+       concurrently with another connection's thread mid-read of the old one (via
+       get_media_playlist) that was a genuine use-after-free crash. Guards every
+       access to media_data_store/num_uri. */
+    pthread_mutex_t media_data_store_lock;
 };
 
 //  initialize airplay_video service.
@@ -98,6 +105,7 @@ airplay_video_t *airplay_video_init(raop_t *raop, unsigned short http_port, cons
     airplay_video->media_data_store = NULL;
     airplay_video->master_playlist = NULL;
     airplay_video->num_uri = 0;
+    pthread_mutex_init(&airplay_video->media_data_store_lock, NULL);
     airplay_video->next_uri = 0;
     return airplay_video;
 }
@@ -126,9 +134,12 @@ airplay_video_destroy(airplay_video_t *airplay_video) {
     if (airplay_video->language_code) {
        free(airplay_video->language_code);
     }
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
     if (airplay_video->media_data_store) {
         destroy_media_data_store(airplay_video);
     }
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+    pthread_mutex_destroy(&airplay_video->media_data_store_lock);
     if (airplay_video->master_playlist){
         free (airplay_video->master_playlist);
     }
@@ -294,10 +305,12 @@ int get_next_media_uri_id(airplay_video_t *airplay_video) {
 }
 
 void store_master_playlist(airplay_video_t *airplay_video, char *master_playlist) {
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
     if (airplay_video->master_playlist) {
         free (airplay_video->master_playlist);
     }
     airplay_video->master_playlist = master_playlist;
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
 }
 
 typedef struct language_s {
@@ -523,8 +536,21 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
     return new_master_playlist;
 }
 
+/* returns a heap copy the caller must free -- see get_media_playlist for why */
 char *get_master_playlist(airplay_video_t *airplay_video) {
-    return  airplay_video->master_playlist;
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
+    char *copy = NULL;
+    if (airplay_video->master_playlist) {
+        size_t len = strlen(airplay_video->master_playlist);
+        copy = (char *) malloc(len + 1);
+        if (!copy) {
+            printf("Memory allocation failure (get_master_playlist copy)\n");
+            exit(1);
+        }
+        memcpy(copy, airplay_video->master_playlist, len + 1);
+    }
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+    return copy;
 }
 
 /* media_data_store */
@@ -549,7 +575,8 @@ void destroy_media_data_store(airplay_video_t *airplay_video) {
     airplay_video->num_uri = 0;
 }
 
-void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, int num_uri) {  
+void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, int num_uri) {
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
     destroy_media_data_store(airplay_video);
     media_item_t *media_data_store = calloc(num_uri, sizeof(media_item_t));
     if (!media_data_store) {
@@ -569,6 +596,7 @@ void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, 
     }
     airplay_video->media_data_store = media_data_store;
     airplay_video->num_uri = num_uri;
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
 }
 
 
@@ -622,10 +650,13 @@ static int parse_media_playlist(media_item_t *media_item) {
 }
 
 int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, int *count, float *duration, bool *endlist, int num) {
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
     media_item_t *media_data_store = airplay_video->media_data_store;
     if ( num < 0 ||  num >= airplay_video->num_uri) {
+        pthread_mutex_unlock(&airplay_video->media_data_store_lock);
         return -1;
     } else if (media_data_store[num].playlist) {
+        pthread_mutex_unlock(&airplay_video->media_data_store_lock);
         return -2;
     }
     /* dont store duplicate media paylists */
@@ -634,6 +665,7 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
             if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
                 media_data_store[num].num = i;
                 free (media_playlist);
+                pthread_mutex_unlock(&airplay_video->media_data_store_lock);
                 return 1;
             }
             /* same URI but different content: expected for live streams, whose
@@ -649,21 +681,40 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     media_item->duration = *duration;
     media_item->endlist = *endlist;
     parse_media_playlist(media_item);
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
     return 0;
 }
 
+/* returns a heap copy the caller must free -- not the internal pointer, which a
+   concurrent live-playlist refresh (create_media_data_store) can free out from
+   under a caller still using it */
 char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *duration, const char *uri) {
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
     media_item_t *media_data_store = airplay_video->media_data_store;
     if (media_data_store == NULL) {
+        pthread_mutex_unlock(&airplay_video->media_data_store_lock);
         return NULL;
     }
     for (int i = 0; i < airplay_video->num_uri; i++) {
         if (strstr(media_data_store[i].uri, uri)) {
-            *count = media_data_store[media_data_store[i].num].count;
-            *duration = media_data_store[media_data_store[i].num].duration;
-            return media_data_store[media_data_store[i].num].playlist;
+            const char *playlist = media_data_store[media_data_store[i].num].playlist;
+            char *copy = NULL;
+            if (playlist) {
+                *count = media_data_store[media_data_store[i].num].count;
+                *duration = media_data_store[media_data_store[i].num].duration;
+                size_t len = strlen(playlist);
+                copy = (char *) malloc(len + 1);
+                if (!copy) {
+                    printf("Memory allocation failure (get_media_playlist copy)\n");
+                    exit(1);
+                }
+                memcpy(copy, playlist, len + 1);
+            }
+            pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+            return copy;
         }
     }
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
     return NULL;
 }
 

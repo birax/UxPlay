@@ -983,10 +983,11 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
             }
             memcpy(data, master_playlist, len);
             data[len] = '\0';
+            free(master_playlist); /* get_master_playlist now returns an owned copy */
             *response_data = data;
             *response_datalen = (int ) len;
         } else {
-            logger_log(raop->logger, LOGGER_ERR,"requested master playlist %s not found", url); 
+            logger_log(raop->logger, LOGGER_ERR,"requested master playlist %s not found", url);
         }
 
     } else {
@@ -995,10 +996,11 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
         char *media_playlist = get_media_playlist(airplay_video, &chunks, &duration, url);
         if (media_playlist) {
             char *data  = adjust_yt_condensed_playlist(media_playlist);
+            free(media_playlist); /* get_media_playlist now returns an owned copy */
             *response_data = data;
             *response_datalen = strlen(data);
             logger_log(raop->logger, LOGGER_INFO,
-                       "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration); 
+                       "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration);
         } else {
             logger_log(raop->logger, LOGGER_ERR,"requested media playlist %s not found", url); 
         }
