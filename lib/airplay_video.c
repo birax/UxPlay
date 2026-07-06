@@ -23,9 +23,17 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "raop.h"
 #include "airplay_video.h"
+
+/* How often (seconds) a live (no #EXT-X-ENDLIST) media playlist gets a fresh
+   on-demand refetch while actively being served -- see get_media_playlist. Roughly
+   matches the ~5s segment duration these YouTube live playlists have been observed
+   to use; refreshing at that cadence keeps up with newly-available segments without
+   hammering the relay. */
+#define MEDIA_PLAYLIST_REFRESH_SECS 5
 
 typedef enum playlist_type_e {
     NONE,
@@ -43,6 +51,16 @@ struct media_item_s {
     playlist_type_t playlist_type;
     int hls_version;
     int media_sequence;
+    /* true while an on-demand refetch (triggered by http_handler_hls after a cache
+       miss, or a stale-for-live-content check, below) is in flight for this slot, so
+       a second concurrent miss for the same URI doesn't fire a duplicate
+       fcup_request. */
+    bool fetch_pending;
+    /* wall-clock time this slot's playlist was last (re)stored. A VOD playlist is
+       fetched once and never goes stale; a live one keeps rolling forward and needs
+       periodic refreshing or ExoPlayer eventually calls it "stuck" (unchanging for
+       too long) -- see get_media_playlist. */
+    time_t last_fetched;
 };
 
 struct airplay_video_s {
@@ -69,6 +87,14 @@ struct airplay_video_s {
        get_media_playlist) that was a genuine use-after-free crash. Guards every
        access to media_data_store/num_uri. */
     pthread_mutex_t media_data_store_lock;
+    /* true once on_video_play has fired for the current media_data_store generation.
+       Before that point, media playlist /action responses are matched to a slot by
+       strict FIFO position (the original, unchanged behavior -- exact URL matching
+       is unreliable here, the client's reported URL doesn't always match ours
+       byte-for-byte). After that point, any further media playlist response must be
+       an on-demand refetch (see http_handler_hls / get_media_playlist), which can
+       arrive out of order, so those are matched by URL instead. */
+    bool initial_fetch_complete;
 };
 
 //  initialize airplay_video service.
@@ -593,10 +619,21 @@ void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, 
         media_data_store[i].playlist_type = NONE;
         media_data_store[i].hls_version = 0;
         media_data_store[i].media_sequence = 0;
+        media_data_store[i].fetch_pending = false; /* calloc already zeroes this; explicit for clarity */
+        media_data_store[i].last_fetched = 0;
     }
     airplay_video->media_data_store = media_data_store;
     airplay_video->num_uri = num_uri;
+    airplay_video->initial_fetch_complete = false;
     pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+}
+
+void set_initial_fetch_complete(airplay_video_t *airplay_video) {
+    airplay_video->initial_fetch_complete = true;
+}
+
+bool get_initial_fetch_complete(airplay_video_t *airplay_video) {
+    return airplay_video->initial_fetch_complete;
 }
 
 
@@ -655,24 +692,37 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     if ( num < 0 ||  num >= airplay_video->num_uri) {
         pthread_mutex_unlock(&airplay_video->media_data_store_lock);
         return -1;
-    } else if (media_data_store[num].playlist) {
+    } else if (media_data_store[num].playlist && !media_data_store[num].fetch_pending) {
+        /* fetch_pending means http_handler_hls explicitly asked for a fresh copy of
+           an already-fetched slot (a live-stream on-demand refetch) -- that's the one
+           case an already-populated slot is expected to be overwritten. */
         pthread_mutex_unlock(&airplay_video->media_data_store_lock);
         return -2;
     }
-    /* dont store duplicate media paylists */
-    for (int i = 0; i < num ; i++) {
-        if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
-            if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
-                media_data_store[num].num = i;
-                free (media_playlist);
-                pthread_mutex_unlock(&airplay_video->media_data_store_lock);
-                return 1;
+    if (media_data_store[num].fetch_pending) {
+        media_data_store[num].fetch_pending = false;
+        if (media_data_store[num].playlist) {
+            free(media_data_store[num].playlist);
+            media_data_store[num].playlist = NULL;
+        }
+    } else {
+        /* dont store duplicate media paylists (only meaningful for the initial,
+           sequential fetch-everything-before-play pass; an on-demand refetch above
+           always overwrites its own slot directly) */
+        for (int i = 0; i < num ; i++) {
+            if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
+                if (strcmp(media_data_store[i].playlist, media_playlist) == 0) {
+                    media_data_store[num].num = i;
+                    free (media_playlist);
+                    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+                    return 1;
+                }
+                /* same URI but different content: expected for live streams, whose
+                   media playlist keeps changing (new segments appended/old ones
+                   dropped) -- unlike VOD, it's not actually a duplicate. Store this
+                   slot's fresh content instead of aliasing it to the stale one. */
+                break;
             }
-            /* same URI but different content: expected for live streams, whose
-               media playlist keeps changing (new segments appended/old ones
-               dropped) -- unlike VOD, it's not actually a duplicate. Store this
-               slot's fresh content instead of aliasing it to the stale one. */
-            break;
         }
     }
     media_item_t *media_item = &media_data_store[num];
@@ -680,6 +730,7 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     media_item->count = *count;
     media_item->duration = *duration;
     media_item->endlist = *endlist;
+    media_item->last_fetched = time(NULL);
     parse_media_playlist(media_item);
     pthread_mutex_unlock(&airplay_video->media_data_store_lock);
     return 0;
@@ -687,8 +738,22 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
 
 /* returns a heap copy the caller must free -- not the internal pointer, which a
    concurrent live-playlist refresh (create_media_data_store) can free out from
-   under a caller still using it */
-char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *duration, const char *uri) {
+   under a caller still using it.
+
+   should_fetch is set to true either when uri matches a known (already-allocated)
+   slot that has no content yet, OR when it has content but is a live playlist (no
+   #EXT-X-ENDLIST) that hasn't been refreshed in a while -- ExoPlayer (and any real
+   HLS player) expects a live playlist's content to keep changing, and eventually
+   calls it "stuck" if the same copy is served forever. A VOD playlist (endlist set)
+   is exempt: it's correct for that content to never change. Either way this signals
+   the caller (http_handler_hls) that it's worth firing an on-demand fcup_request for
+   this URI. Left false if uri doesn't match any known slot, or a fetch for it is
+   already pending. When *should_fetch is true, *remote_uri is set to the slot's full
+   remote URI (owned by media_data_store, valid only until the next
+   create_media_data_store -- caller must use it, e.g. to call fcup_request, before
+   returning from this request). */
+char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *duration, const char *uri, bool *should_fetch, const char **remote_uri) {
+    *should_fetch = false;
     pthread_mutex_lock(&airplay_video->media_data_store_lock);
     media_item_t *media_data_store = airplay_video->media_data_store;
     if (media_data_store == NULL) {
@@ -697,11 +762,12 @@ char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *dur
     }
     for (int i = 0; i < airplay_video->num_uri; i++) {
         if (strstr(media_data_store[i].uri, uri)) {
-            const char *playlist = media_data_store[media_data_store[i].num].playlist;
+            media_item_t *item = &media_data_store[media_data_store[i].num];
+            const char *playlist = item->playlist;
             char *copy = NULL;
             if (playlist) {
-                *count = media_data_store[media_data_store[i].num].count;
-                *duration = media_data_store[media_data_store[i].num].duration;
+                *count = item->count;
+                *duration = item->duration;
                 size_t len = strlen(playlist);
                 copy = (char *) malloc(len + 1);
                 if (!copy) {
@@ -709,6 +775,16 @@ char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *dur
                     exit(1);
                 }
                 memcpy(copy, playlist, len + 1);
+                if (!item->endlist && !item->fetch_pending &&
+                    time(NULL) - item->last_fetched >= MEDIA_PLAYLIST_REFRESH_SECS) {
+                    item->fetch_pending = true;
+                    *should_fetch = true;
+                    *remote_uri = item->uri;
+                }
+            } else if (!item->fetch_pending) {
+                item->fetch_pending = true;
+                *should_fetch = true;
+                *remote_uri = item->uri;
             }
             pthread_mutex_unlock(&airplay_video->media_data_store_lock);
             return copy;
@@ -724,6 +800,28 @@ char * get_media_uri_by_num(airplay_video_t *airplay_video, int num) {
         return  media_data_store[num].uri;
     }
     return NULL;
+}
+
+/* Finds which slot a FCUP response belongs to by matching the URL that was actually
+   fetched, rather than assuming strict FIFO order. The initial sequential fetch (one
+   URI at a time, in order, before on_video_play) happens to always get this right by
+   position too, but an on-demand refetch (triggered by http_handler_hls after
+   on_video_play, for a live stream) can complete out of that order entirely -- so
+   http_handler_action uses this instead of trusting get_next_media_uri_id() blindly. */
+int get_media_uri_index_by_remote_url(airplay_video_t *airplay_video, const char *remote_url) {
+    pthread_mutex_lock(&airplay_video->media_data_store_lock);
+    media_item_t *media_data_store = airplay_video->media_data_store;
+    int found = -1;
+    if (media_data_store) {
+        for (int i = 0; i < airplay_video->num_uri; i++) {
+            if (media_data_store[i].uri && strcmp(media_data_store[i].uri, remote_url) == 0) {
+                found = i;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&airplay_video->media_data_store_lock);
+    return found;
 }
 
 int analyze_media_playlist(char *playlist, float *duration, bool *endlist) {
@@ -1013,9 +1111,27 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
             if (i != last) {
                 end = strchr(end, '/');
             } else {
-                /* the next line starts with either #EXTINF (usually) 
+                /* the next line starts with either #EXTINF (usually)
                 or #EXT-X-ENDLIST (at last chunk)*/
 	            end = strstr(end, "#EXT");
+            }
+            if (!end) {
+                if (i == last) {
+                    /* live streams (no #EXT-X-ENDLIST) or otherwise-unexpected shapes
+                       can leave the last chunk with no following "#EXT" marker --
+                       treat the rest of the string as this (final) chunk's content. */
+                    end = old_pos + strlen(old_pos);
+                } else {
+                    /* no '/' separator found for a non-final param: can't safely
+                       locate where this param's slice ends without one. Bailing out
+                       here (rather than the old fallback of treating "rest of
+                       string" as this slice) matters because that fallback advanced
+                       old_pos to the end of the buffer and then one more byte past
+                       it for the next iteration -- a real out-of-bounds pointer that
+                       crashed on a later dereference. Stop rewriting chunks; the
+                       tail-copy below carries the remainder through unmodified. */
+                    goto stop_rewriting_chunks;
+                }
             }
             *new_pos = '/';
             byte_count++;
@@ -1027,9 +1143,17 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
             byte_count++;
             new_pos++;
 
-            /* live streams (no #EXT-X-ENDLIST) or otherwise-unexpected shapes can leave
-               the last chunk with no following '/' or "#EXT" marker to find here */
-            if (!end) end = old_pos + strlen(old_pos);
+            if (end < old_pos) {
+                /* an unexpected tag (e.g. EXT-X-DISCONTINUITY/EXT-X-PROGRAM-DATE-TIME,
+                   both legitimate in live playlists per RFC 8216, but not part of
+                   this condensed-URI slice format the rest of this loop assumes)
+                   matched "#EXT" or '/' earlier than expected. Using it anyway would
+                   desync old_pos from ptr (the next #EXTINF the outer loop already
+                   found) and each further chunk compounds that error until some
+                   later iteration's pointer arithmetic goes out of bounds -- which is
+                   exactly the crash this guards against. */
+                goto stop_rewriting_chunks;
+            }
             len = end - old_pos;
             end++;
 
@@ -1041,9 +1165,18 @@ char *adjust_yt_condensed_playlist(const char *media_playlist) {
                 old_pos++; /* last entry is not followed by "/" separator */
             }
         }
+        if (ptr && old_pos != ptr) {
+            /* old_pos (where the params rewriting for this chunk ended up) and ptr
+               (the next #EXTINF, found independently before this loop ran) should
+               always coincide -- if they don't, some assumption about this chunk's
+               shape didn't hold (again, most likely an interleaved live-only tag).
+               Bail out rather than let the mismatch compound across further chunks. */
+            goto stop_rewriting_chunks;
+        }
     }
+ stop_rewriting_chunks:
     /* copy tail */
-     
+
     len = media_playlist + strlen(media_playlist) - old_pos;
     memcpy(new_pos, old_pos, len);
     byte_count += len;

@@ -676,8 +676,39 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
             free (uri_list);
             num_uri =  get_num_media_uri(airplay_video);
             set_next_media_uri_id(airplay_video, 0);
+        } else if (get_initial_fetch_complete(airplay_video)) {
+            /* on_video_play already fired for this generation, so this can only be an
+               on-demand refetch (http_handler_hls, live streams) -- those can complete
+               out of order, so match by the URL actually fetched instead of position. */
+            float duration = 0.0f;
+            bool endlist = false;
+            int count = analyze_media_playlist(playlist, &duration, &endlist);
+            int uri_num = get_media_uri_index_by_remote_url(airplay_video, fcup_response_url);
+            if (uri_num < 0) {
+                logger_log(raop->logger, LOGGER_WARNING,
+                           "media playlist response for unknown URL %s, dropping", fcup_response_url);
+                free(playlist);
+            } else {
+                int ret = store_media_playlist(airplay_video, playlist, &count, &duration, &endlist, uri_num);
+                if (ret == 1) {
+                    logger_log(raop->logger, LOGGER_DEBUG,"media_playlist is a duplicate: do not store");
+                } else if (count) {
+                    logger_log(raop->logger, LOGGER_DEBUG,
+                               "\n%s:\nreceived media playlist has %5d chunks, total duration %9.3f secs\n",
+                                fcup_response_url, count, duration);
+                }
+            }
+            /* not part of the initial sequential batch -- don't touch its
+               progress/completion tracking (next_media_uri_id / on_video_play) */
+            plist_mem_free(fcup_response_url);
+            plist_mem_free(type);
+            plist_free(req_root_node);
+            return;
         } else {
-            /* this is a media playlist */
+            /* this is a media playlist, part of the original initial sequential
+               fetch-everything-before-play pass: unchanged from before, matched by
+               strict FIFO position, not by URL (the client-reported URL isn't always
+               byte-identical to what we requested, so a URL match here is unreliable). */
             float duration = 0.0f;
             bool endlist = false;
             int count = analyze_media_playlist(playlist, &duration, &endlist);
@@ -703,6 +734,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
                                                              get_next_FCUP_RequestID(airplay_video));
             set_next_media_uri_id(airplay_video, ++uri_num);
         } else {
+            set_initial_fetch_complete(airplay_video);
             raop->callbacks.on_video_play(raop->callbacks.cls,
                                                 get_playback_location(airplay_video),
                                                 get_start_position_seconds(airplay_video));
@@ -993,7 +1025,9 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
     } else {
         int chunks = 0;
         float duration = 0.0f;
-        char *media_playlist = get_media_playlist(airplay_video, &chunks, &duration, url);
+        bool should_fetch = false;
+        const char *remote_uri = NULL;
+        char *media_playlist = get_media_playlist(airplay_video, &chunks, &duration, url, &should_fetch, &remote_uri);
         if (media_playlist) {
             char *data  = adjust_yt_condensed_playlist(media_playlist);
             free(media_playlist); /* get_media_playlist now returns an owned copy */
@@ -1002,9 +1036,22 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
             logger_log(raop->logger, LOGGER_INFO,
                        "Requested media_playlist %s has %5d chunks, total duration %9.3f secs", url, chunks, duration);
         } else {
-            logger_log(raop->logger, LOGGER_ERR,"requested media playlist %s not found", url); 
+            logger_log(raop->logger, LOGGER_ERR,"requested media playlist %s not found", url);
         }
-	    
+        if (should_fetch) {
+            /* Live streams: either this slot was never fetched, or its existing copy
+               is old enough that ExoPlayer will eventually decide it's "stuck" --
+               ask the client to relay a fresh copy either way. This request
+               completes asynchronously via a later POST /action
+               unhandledURLResponse; this GET still answers with whatever we have
+               right now (possibly nothing, possibly the previous copy), but the
+               client's own periodic re-request should find fresher content next
+               time. */
+            logger_log(raop->logger, LOGGER_INFO, "triggering on-demand fetch for %s", remote_uri);
+            fcup_request((void *) conn, remote_uri, get_apple_session_id(airplay_video),
+                         get_next_FCUP_RequestID(airplay_video));
+        }
+
     }
 
     http_response_add_header(response, "Access-Control-Allow-Headers", "Content-type");
