@@ -766,14 +766,16 @@ static void
 http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *response,
                       char **response_data, int *response_datalen) {
     raop_t *raop = conn->raop;
-    char* playback_location = NULL;
+    char* playback_location = NULL;    /* malloc'd (free) */
+    char* playback_uuid = NULL;        /* malloc'd (free) */
     char* client_proc_name = NULL;
     plist_t req_root_node = NULL;
     float start_position_seconds = 0.0f;
     bool data_is_binary_plist = false;
     char supported_hls_proc_names[] = "YouTube;";
     airplay_video_t *airplay_video = NULL;
-    
+    int id = -1;
+
     logger_log(raop->logger, LOGGER_DEBUG, "http_handler_play");
 
     const char* apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
@@ -782,7 +784,7 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         goto play_error;
     }
 
-    int request_datalen = -1;    
+    int request_datalen = -1;
     const char *request_data = http_request_get_data(request, &request_datalen);
 
     if (request_datalen > 0) {
@@ -793,19 +795,101 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         free (header_str);
     }
 
-    if (!data_is_binary_plist) {
-         logger_log(raop->logger, LOGGER_ERR, "Play request Content is not binary_plist (unsupported)");
+    if (request_datalen <= 0) {
+         logger_log(raop->logger, LOGGER_ERR, "Play request has no body");
          goto play_error;
     }
 
-    plist_from_bin(request_data, request_datalen, &req_root_node);
+    if (data_is_binary_plist) {
+        plist_from_bin(request_data, request_datalen, &req_root_node);
 
-    plist_t req_uuid_node = plist_dict_get_item(req_root_node, "uuid");
-    if (!req_uuid_node) {
-       goto play_error;
+        plist_t req_uuid_node = plist_dict_get_item(req_root_node, "uuid");
+        if (req_uuid_node) {
+            char *uuid_val = NULL;
+            plist_get_string_val(req_uuid_node, &uuid_val);
+            if (uuid_val) {
+                playback_uuid = strdup(uuid_val);
+                plist_mem_free(uuid_val);
+            }
+        }
+
+        plist_t req_content_location_node = plist_dict_get_item(req_root_node, "Content-Location");
+        if (req_content_location_node) {
+            char *location_val = NULL;
+            plist_get_string_val(req_content_location_node, &location_val);
+            if (location_val) {
+                playback_location = strdup(location_val);
+                plist_mem_free(location_val);
+            }
+        }
+
+        /* informational only: absence must not fail the request (only YouTube-style
+           senders are known to always include it) */
+        plist_t req_client_proc_name_node = plist_dict_get_item(req_root_node, "clientProcName");
+        if (req_client_proc_name_node) {
+            plist_get_string_val(req_client_proc_name_node, &client_proc_name);
+            if (client_proc_name && !strstr(supported_hls_proc_names, client_proc_name)){
+                logger_log(raop->logger, LOGGER_WARNING, "Unsupported HLS streaming format: clientProcName %s not found in supported list: %s",
+                           client_proc_name, supported_hls_proc_names);
+            }
+            plist_mem_free(client_proc_name);
+            client_proc_name = NULL;
+        }
+
+        plist_t req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
+        if (!req_start_position_seconds_node) {
+            /* some senders use a "Start-Position" real instead */
+            req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position");
+        }
+        if (!req_start_position_seconds_node) {
+            logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");
+        } else {
+             double start_position = 0.0;
+             plist_get_real_val(req_start_position_seconds_node, &start_position);
+             start_position_seconds = (float) start_position;
+        }
+    } else {
+        /* text/parameters form (e.g. iFit and other non-YouTube senders):
+               Content-Location: https://host/path/playlist.m3u8
+               Start-Position: 12.46                                  */
+        char *body = (char *) calloc(request_datalen + 1, sizeof(char));
+        if (!body) {
+            printf("Memory allocation failed (body)\n");
+            exit(1);
+        }
+        memcpy(body, request_data, request_datalen);
+        char *saveptr = NULL;
+        for (char *line = strtok_r(body, "\r\n", &saveptr); line != NULL;
+             line = strtok_r(NULL, "\r\n", &saveptr)) {
+            char *sep = strchr(line, ':');
+            if (!sep) {
+                continue;
+            }
+            *sep = '\0';
+            char *value = sep + 1;
+            while (*value == ' ' || *value == '\t') {
+                value++;
+            }
+            if (!strcmp(line, "Content-Location")) {
+                free(playback_location);
+                playback_location = strdup(value);
+            } else if (!strcmp(line, "Start-Position")) {
+                start_position_seconds = (float) atof(value);
+            }
+        }
+        free(body);
     }
-    char* playback_uuid = NULL;
-    plist_get_string_val(req_uuid_node, &playback_uuid);
+
+    /* video_play must never fire without a playback location */
+    if (!playback_location || !strlen(playback_location)) {
+        logger_log(raop->logger, LOGGER_ERR, "Play request did not provide a Content-Location");
+        goto play_error;
+    }
+
+    /* the text/parameters form has no uuid: key the playlist on the session id instead */
+    if (!playback_uuid) {
+        playback_uuid = strdup(apple_session_id);
+    }
 
 #if 0
     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
@@ -817,14 +901,26 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     printf("new playback_uuid %s\n\n", playback_uuid);
 #endif
 
-    int id = -1;
     id = get_playlist_by_uuid(raop, playback_uuid);
+
+    /* a previous failed POST /play may have left a half-initialized playlist (uuid
+       stored but no playback location) behind: replaying it would invoke
+       on_video_play with a NULL location, so discard it and start afresh */
+    if (id >= 0 && !get_playback_location(raop->airplay_video[id])) {
+        logger_log(raop->logger, LOGGER_INFO,
+                   "discarding incomplete stored playlist playback_uuid %s", playback_uuid);
+        raop_destroy_airplay_video(raop, id);
+        id = -1;
+    }
 
     /* check if playlist is already downloaded and stored (may have been interrupted by advertisements ) */
     if (id >= 0) {
       //printf("====use EXISTING  airplay_video[%d] %p %s %s\n", id, raop->airplay_video[id], playback_uuid, get_playback_uuid(raop->airplay_video[id]));
-        plist_mem_free(playback_uuid);
-        plist_free(req_root_node);
+        free(playback_uuid);
+        free(playback_location);
+        if (req_root_node) {
+            plist_free(req_root_node);
+        }
         raop->current_video = id;
         airplay_video = hls_get_current_video(raop);
         assert(airplay_video);
@@ -873,7 +969,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     assert(airplay_video);
     set_apple_session_id(airplay_video, apple_session_id, strlen(apple_session_id));
     set_playback_uuid(airplay_video, playback_uuid, strlen(playback_uuid));
-    plist_mem_free (playback_uuid);
+    free(playback_uuid);
+    playback_uuid = NULL;
     count++;
 
     /* ensure that space will always be available for adding future playlists */
@@ -894,42 +991,16 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 	       get_duration(raop->airplay_video[i]));
     }
 #endif
-	   
-    plist_t req_content_location_node = plist_dict_get_item(req_root_node, "Content-Location");
-    if (!req_content_location_node) {
-        goto play_error;
-    } else {
-        plist_get_string_val(req_content_location_node, &playback_location);
-    }
 
-    plist_t req_client_proc_name_node = plist_dict_get_item(req_root_node, "clientProcName");
-    if (!req_client_proc_name_node) {
-        goto play_error;
-    } else {
-        plist_get_string_val(req_client_proc_name_node, &client_proc_name);
-        if (!strstr(supported_hls_proc_names, client_proc_name)){
-            logger_log(raop->logger, LOGGER_WARNING, "Unsupported HLS streaming format: clientProcName %s not found in supported list: %s",
-                       client_proc_name, supported_hls_proc_names);
-        }
-        plist_mem_free(client_proc_name);
-    }
-
-    plist_t req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
-    if (!req_start_position_seconds_node) {
-        logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");	    
-    } else {
-         double start_position = 0.0;
-         plist_get_real_val(req_start_position_seconds_node, &start_position);
-         start_position_seconds = (float) start_position;
-    }
     set_start_position_seconds(airplay_video, (float) start_position_seconds);
 
-    /* we only support HLS if the playback location is terminated by "/master.m3u8" */
+    /* YouTube-style senders send a Content-Location terminated by "/master.m3u8":
+       its playlists are fetched from the sender over the reverse http channel (FCUP)
+       and served to the media player from a local proxy uri.   Other senders (e.g.
+       iFit) send a plain http(s) HLS url that the media player can fetch directly,
+       with no FCUP/proxy step needed. */
     const char *uri_suffix = strstr(playback_location, "/master.m3u8");
-    if (!uri_suffix) { 
-        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);	    
-        goto play_error;
-    } else {
+    if (uri_suffix) {
         size_t len = strlen(get_uri_local_prefix(airplay_video)) + strlen(uri_suffix);
         char *location = (char *) calloc(len + 1, sizeof(char));
         if (!location) {
@@ -947,14 +1018,24 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         }
         strcat(uri_prefix, playback_location);
         char *end = strstr(uri_prefix, "/master.m3u8");
-        *end = '\0';						  
+        *end = '\0';
         set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
         free (uri_prefix);
+        set_next_media_uri_id(airplay_video, 0);
+        fcup_request((void *) conn, playback_location, apple_session_id, get_next_FCUP_RequestID(airplay_video));
+    } else if (!strncmp(playback_location, "http://", strlen("http://")) ||
+               !strncmp(playback_location, "https://", strlen("https://"))) {
+        logger_log(raop->logger, LOGGER_INFO, "Content-Location is a direct url:\n%s", playback_location);
+        set_playback_location(airplay_video, playback_location, strlen(playback_location));
+        raop->callbacks.on_video_play(raop->callbacks.cls,
+                                      get_playback_location(airplay_video),
+                                      start_position_seconds);
+    } else {
+        logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
+        goto play_error;
     }
-    set_next_media_uri_id(airplay_video, 0);
-    fcup_request((void *) conn, playback_location, apple_session_id, get_next_FCUP_RequestID(airplay_video));
 
-    plist_mem_free(playback_location);
+    free(playback_location);
 
     if (req_root_node) {
         plist_free(req_root_node);
@@ -962,14 +1043,20 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     return;
 
  play_error:;
-    plist_mem_free(playback_location);
+    free(playback_location);
+    free(playback_uuid);
     if (req_root_node) {
         plist_free(req_root_node);
     }
-    logger_log(raop->logger, LOGGER_ERR, "Could not find valid Plist Data for POST/play request, Unhandled");
+    /* discard a half-initialized playlist (no playback location yet) so a client
+       retry can't replay it */
+    if (id >= 0 && raop->airplay_video[id] && !get_playback_location(raop->airplay_video[id])) {
+        raop_destroy_airplay_video(raop, id);
+    }
+    logger_log(raop->logger, LOGGER_ERR, "Could not find valid data in POST /play request, Unhandled");
+    /* fail only this request: don't reset the whole connection (a sender retry
+       with a valid request should still be able to succeed on this session) */
     http_response_init(response, "HTTP/1.1", 400, "Bad Request");
-    http_response_set_disconnect(response, 1);
-    raop->callbacks.conn_reset(raop->callbacks.cls, 2);
 }
 
 /* the HLS handler handles http requests GET /[uri] on the HLS channel from the media player to the Server, asking for
