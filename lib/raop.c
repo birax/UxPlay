@@ -88,6 +88,13 @@ struct raop_s {
     /* activate support for HLS live streaming */
     bool hls_support;
     bool hls_pending;
+
+    /* the connection (raop_conn_t) that carried the current video session's POST
+       /play; set by http_handler_play, cleared by http_handler_stop and by a
+       replacement /play. If it dies while still set, the sender abandoned the
+       session without any stop signal (see conn_destroy). All access is from the
+       single httpd thread. */
+    void *video_play_conn;
   
     /* used in digest authentication */
     char *nonce;
@@ -547,7 +554,30 @@ static void
 conn_destroy(void *ptr) {
     raop_conn_t *conn = ptr;
     raop_t *raop = conn->raop;
-    logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
+    /* INFO (not DEBUG): connection lifecycle with types is the key diagnostic for
+       senders that end video sessions by silently closing connections */
+    static const char *conn_type_names[] = { "Unknown", "RAOP", "AirPlay", "PTTH", "HLS" };
+    logger_log(raop->logger, LOGGER_INFO, "Destroying connection %p type %s", conn,
+               conn_type_names[conn->connection_type]);
+
+    if (raop->video_play_conn == ptr) {
+        /* The connection that carried the video session's POST /play (and its
+           playback conversation) is closing without a POST /stop and without a
+           replacement /play: the sender abandoned the session. Seen with iFit's
+           'end' button: it only sends /rate 0, keeps the AirPlay route mounted
+           (other connections stay open and playback-info polling continues), and
+           iOS quietly closes the session's connections ~60s later -- so neither
+           on_video_stop, the connection counter, nor a request-silence watchdog
+           ever fires. The Android glue maps RESET_TYPE_HLS_CONN_CLOSED to a video
+           stop only when playback isn't actively running, and doesn't touch other
+           connections. */
+        raop->video_play_conn = NULL;
+        logger_log(raop->logger, LOGGER_INFO,
+                   "video session's play connection closed without POST /stop");
+        if (raop->callbacks.video_reset) {
+            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_CONN_CLOSED);
+        }
+    }
 
     if (raop->callbacks.conn_destroy) {
         raop->callbacks.conn_destroy(raop->callbacks.cls);
@@ -638,7 +668,8 @@ raop_init(raop_callbacks_t *callbacks) {
 
     raop->hls_support = false;
     raop->hls_pending = false;
-    
+    raop->video_play_conn = NULL;
+
     raop->nonce = NULL;
 
     raop->lang = NULL;
@@ -854,6 +885,9 @@ void raop_remove_known_connections(raop_t * raop) {
 }
 
 void raop_remove_hls_connections(raop_t * raop) {
+    /* these connections are being torn down deliberately: their destruction must
+       not be misread as the sender abandoning the session */
+    raop->video_play_conn = NULL;
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_HLS);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_PTTH);
     httpd_remove_connections_by_type(raop->httpd, CONNECTION_TYPE_AIRPLAY);
@@ -880,6 +914,8 @@ void raop_handle_eos(raop_t *raop) {
     assert (id >= 0);
     raop_destroy_airplay_video(raop, id);
     raop->current_video = -1;
+    /* the session is over; its play connection closing later is not abandonment */
+    raop->video_play_conn = NULL;
     /* reset video without deleting raop->airplay_video */
     raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_EOS);
 }

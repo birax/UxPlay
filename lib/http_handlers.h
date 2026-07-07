@@ -152,6 +152,9 @@ http_handler_stop(raop_conn_t *conn, http_request_t *request, http_response_t *r
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST stop");
 
+    /* an explicit stop: this session's play connection closing later must not be
+       treated as sender abandonment (see conn_destroy in raop.c) */
+    raop->video_play_conn = NULL;
     raop->callbacks.on_video_stop(raop->callbacks.cls);
 }
 
@@ -1034,6 +1037,10 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
         goto play_error;
     }
+
+    /* remember which connection owns this video session: some senders (iFit) end a
+       session by just closing this connection, with no /stop (see conn_destroy) */
+    raop->video_play_conn = (void *) conn;
 
     free(playback_location);
 

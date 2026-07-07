@@ -65,7 +65,11 @@ typedef enum reset_type_e {
     RESET_TYPE_HLS_SHUTDOWN,
     RESET_TYPE_HLS_EOS,
     RESET_TYPE_ON_VIDEO_PLAY,
-    RESET_TYPE_RTP_TO_HLS_TEARDOWN
+    RESET_TYPE_RTP_TO_HLS_TEARDOWN,
+    /* the connection that carried the video session's POST /play closed without a
+       POST /stop or a replacement /play: the sender abandoned the session (see
+       conn_destroy in raop.c) */
+    RESET_TYPE_HLS_CONN_CLOSED
 } reset_type_t;
 
 struct raop_callbacks_s {
